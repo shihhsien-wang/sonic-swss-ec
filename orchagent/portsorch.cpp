@@ -4133,6 +4133,7 @@ void PortsOrch::doVlanTask(Consumer &consumer)
         {
             // Retrieve attributes
             uint32_t mtu = 0;
+            uint32_t meta_data = 0;
             MacAddress mac;
             string hostif_name = "";
             for (auto i : kfvFieldsValues(t))
@@ -4148,6 +4149,10 @@ void PortsOrch::doVlanTask(Consumer &consumer)
                 if (fvField(i) == "host_ifname")
                 {
                     hostif_name = fvValue(i);
+                }
+                if (fvField(i) == "meta_data")
+                {
+                    meta_data = (uint32_t)stoul(fvValue(i));
                 }
             }
 
@@ -4199,6 +4204,20 @@ void PortsOrch::doVlanTask(Consumer &consumer)
                         // Error message is printed by "createVlanHostIntf" so just handle failure gracefully.
                         it = consumer.m_toSync.erase(it);
                         continue;
+                    }
+                }
+                if (meta_data != 0)
+                {
+                    vl.m_meta_data = meta_data;
+                    m_portList[vlan_alias] = vl;
+                    if (vl.m_rif_id)
+                    {
+                        sai_attribute_t attr;
+
+                        attr.id = SAI_VLAN_ATTR_META_DATA;
+                        attr.value.s32 = meta_data;
+
+                        sai_vlan_api->set_vlan_attribute(vl.m_vlan_info.vlan_oid, &attr);
                     }
                 }
             }
