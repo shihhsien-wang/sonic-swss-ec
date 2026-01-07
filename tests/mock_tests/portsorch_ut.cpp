@@ -252,6 +252,27 @@ namespace portsorch_test
         ASSERT_TRUE(taskList.empty());
     }
 
+    sai_create_vlan_fn old_create_vlan_api;
+    sai_set_vlan_attribute_fn old_set_vlan_attr_api;
+    int create_vlan_count = 0;
+    int set_vlan_attr_count = 0;
+
+    sai_status_t _ut_sai_create_vlan(_Out_ sai_object_id_t *vlan_id,
+        _In_ sai_object_id_t switch_id,
+        _In_ uint32_t attr_count,
+        _In_ const sai_attribute_t *attr_list)
+    {
+        create_vlan_count++;
+        return old_create_vlan_api(vlan_id, switch_id, attr_count, attr_list);
+    }
+
+    sai_status_t _ut_sai_set_vlan_attribute(_In_ sai_object_id_t vlan_id,
+        _In_ const sai_attribute_t *attr)
+    {
+        set_vlan_attr_count++;
+        return old_set_vlan_attr_api(vlan_id, attr);
+    }
+
     struct PortsOrchTest : public ::testing::Test
     {
         shared_ptr<swss::DBConnector> m_app_db;
@@ -471,10 +492,19 @@ namespace portsorch_test
             // Get SAI default ports
             defaultPortList = ut_helper::getInitialSaiPorts();
             ASSERT_TRUE(!defaultPortList.empty());
+
+            old_create_vlan_api = sai_vlan_api->create_vlan;
+            sai_vlan_api->create_vlan = _ut_sai_create_vlan;
+
+            old_set_vlan_attr_api = sai_vlan_api->set_vlan_attribute;
+            sai_vlan_api->set_vlan_attribute = _ut_sai_set_vlan_attribute;
         }
 
         static void TearDownTestCase()
         {
+            sai_vlan_api->create_vlan = old_create_vlan_api;
+            sai_vlan_api->set_vlan_attribute = old_set_vlan_attr_api;
+
             auto status = sai_switch_api->remove_switch(gSwitchId);
             ASSERT_EQ(status, SAI_STATUS_SUCCESS);
             gSwitchId = 0;
@@ -483,6 +513,104 @@ namespace portsorch_test
         }
 
     };
+
+    TEST_F(PortsOrchTest, VlanMetadataTest)
+    {
+        Table vlanTable = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+
+        // Get SAI default ports to populate DB
+        auto ports = ut_helper::getInitialSaiPorts();
+
+        /*
+         * Next we will prepare some configuration data to be consumed by PortsOrch
+         * 32 Ports, 1 LAG, 1 port is LAG member and LAG is in Vlan.
+         */
+
+        // Populate pot table with SAI ports
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+
+        // Set PortConfigDone
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { } });
+
+        // refill consumer
+        gPortsOrch->addExistingData(&portTable);
+        gPortsOrch->addExistingData(&vlanTable);
+
+        // Apply configuration : create ports
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // =========================================================================================
+
+        {
+            std::deque<KeyOpFieldsValuesTuple> entries;
+            auto consumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME));
+            auto current_create_count = create_vlan_count;
+
+            entries.push_back({"Vlan1000", "SET",
+                {
+                    {"admin_status", "up"},
+                    {"mtu", "9100"},
+                }
+            });
+            consumer->addToSync(entries);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+
+            ASSERT_EQ(create_vlan_count, current_create_count + 1);
+        }
+
+        // =========================================================================================
+
+        // set its rif id to simulate it is router port
+        gPortsOrch->m_portList["Vlan1000"].m_rif_id = 1;
+
+        // =========================================================================================
+
+        {
+            std::deque<KeyOpFieldsValuesTuple> entries;
+            auto consumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME));
+            auto current_set_vlan_attr_count = set_vlan_attr_count;
+
+            entries.push_back({"Vlan1000", "SET",
+                {
+                    {"meta_data", "3"},
+                }
+            });
+            consumer->addToSync(entries);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+
+            ASSERT_EQ(set_vlan_attr_count, current_set_vlan_attr_count + 1);
+        }
+
+        // =========================================================================================
+
+        {
+            Port port;
+
+            gPortsOrch->getPort("Vlan1000", port);
+            ASSERT_EQ(port.m_meta_data, 3);
+        }
+
+        // =========================================================================================
+
+        {
+            std::deque<KeyOpFieldsValuesTuple> entries;
+            auto consumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME));
+
+            entries.push_back({"Vlan1000", "DEL",
+                {{}}
+            });
+            consumer->addToSync(entries);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+        }
+
+        // Cleanup ports
+        cleanupPorts(gPortsOrch);
+    }
 
     TEST_F(PortsOrchTest, PortBulkCreateRemove)
     {
